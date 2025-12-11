@@ -108,9 +108,20 @@ class RFExplorerComm(RFExplorer.RFECommunicator):
 
         # Find port
         if port == None:
+            # First try Linux-specific method
             ports = self.find()
             if len(ports) > 0:
                 port = ports[0]
+            # Fallback: use valid ports found by GetConnectedPorts (works on macOS)
+            elif len(self.m_arrValidCP2102Ports) > 0:
+                # Prefer usbserial ports (typical for RF Explorer on macOS)
+                for objPort in self.m_arrValidCP2102Ports:
+                    if 'usbserial' in objPort.device:
+                        port = objPort.device
+                        break
+                # If no usbserial, use first valid port
+                if port == None:
+                    port = self.m_arrValidCP2102Ports[0].device
         if port == None:
             return False
 
@@ -143,11 +154,11 @@ class RFExplorerComm(RFExplorer.RFECommunicator):
     def range(self, center, span):
 
         # Check limits
-        local_span = span 
+        local_span = span
         if local_span > self.MaxSpanMHZ:
             local_span = self.MaxSpanMHZ
-        local_start = center - span / 2
-        local_stop = center + span / 2
+        local_start = center - local_span / 2
+        local_stop = center + local_span / 2
 
         corrected = False
         if local_start < self.MinFreqMHZ:
