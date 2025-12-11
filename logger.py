@@ -39,6 +39,316 @@ objRFE = None
 output_file = None
 
 # ---------------------------------------------------------
+# Channel definitions (frequencies in MHz)
+# ---------------------------------------------------------
+
+CHANNELS = [
+    2400.6,  # 00
+    2404.0,  # 01
+    2406.0,  # 02
+    2408.0,  # 03
+    2410.0,  # 04
+    2412.0,  # 05
+    2414.0,  # 06
+    2416.0,  # 07
+    2418.0,  # 08
+    2420.0,  # 09
+    2422.0,  # 10
+    2424.0,  # 11
+    2428.0,  # 12
+    2430.0,  # 13
+    2432.0,  # 14
+    2434.0,  # 15
+    2436.0,  # 16
+    2438.0,  # 17
+    2440.0,  # 18
+    2442.0,  # 19
+    2444.0,  # 20
+    2446.0,  # 21
+    2448.0,  # 22
+    2450.0,  # 23
+    2452.0,  # 24
+    2454.0,  # 25
+    2456.0,  # 26
+    2458.0,  # 27
+    2460.0,  # 28
+    2462.0,  # 29
+    2464.0,  # 30
+    2466.0,  # 31
+    2468.0,  # 32
+    2470.0,  # 33
+    2472.0,  # 34
+    2474.0,  # 35
+    2476.0,  # 36
+    2478.0,  # 37
+    2481.6,  # 38 broadcast
+    2482.8,  # 39 broadcast
+]
+
+# Channel groups: each group contains 4 channel indices
+CHANNEL_GROUPS = [
+    [7, 17, 27, 37],   # Group 0
+    [0, 10, 20, 30],   # Group 1
+    [5, 15, 25, 35],   # Group 2
+    [2, 12, 22, 32],   # Group 3
+    [6, 26, 16, 36],   # Group 4
+    [4, 24, 14, 34],   # Group 5
+    [1, 21, 11, 31],   # Group 6
+    [3, 23, 13, 33],   # Group 7
+]
+
+BROADCAST_CHANNELS = [38, 39]
+
+# Group colors (ANSI 256 color codes)
+GROUP_COLORS = [
+    196,  # Group 0 - red
+    208,  # Group 1 - orange
+    226,  # Group 2 - yellow
+    46,   # Group 3 - green
+    51,   # Group 4 - cyan
+    21,   # Group 5 - blue
+    93,   # Group 6 - purple
+    201,  # Group 7 - magenta
+]
+BROADCAST_COLOR = 255  # white
+
+# ---------------------------------------------------------
+# Terminal waterfall display
+# ---------------------------------------------------------
+
+WATERFALL_HEIGHT = 20  # rows of history
+WATERFALL_WIDTH = 80   # columns (will be scaled to fit spectrum)
+
+class Waterfall:
+    # Color gradient from blue (low) -> cyan -> green -> yellow -> red (high)
+    COLORS = [
+        16,   # black (noise floor)
+        17, 18, 19, 20, 21,  # dark blues
+        27, 33, 39, 45, 51,  # blues to cyan
+        50, 49, 48, 47, 46,  # cyan to green
+        82, 118, 154, 190, 226,  # green to yellow
+        220, 214, 208, 202, 196,  # yellow to red
+        197, 198, 199, 200, 201,  # bright reds/magentas
+    ]
+
+    def __init__(self, height=WATERFALL_HEIGHT, width=WATERFALL_WIDTH, show_channels=True):
+        self.height = height
+        self.width = width
+        self.rows = []  # list of amplitude arrays
+        self.min_val = -100  # dBm floor
+        self.max_val = -30   # dBm ceiling
+        self.freq_start = 0
+        self.freq_stop = 0
+        self.show_channels = show_channels
+
+    def set_freq_range(self, start, stop):
+        self.freq_start = start
+        self.freq_stop = stop
+
+    def _freq_to_pos(self, freq_mhz):
+        """Convert frequency to x position"""
+        if self.freq_stop == self.freq_start:
+            return 0
+        normalized = (freq_mhz - self.freq_start) / (self.freq_stop - self.freq_start)
+        return int(normalized * (self.width - 1))
+
+    def _get_channel_group(self, ch_idx):
+        """Get the group number for a channel index"""
+        for group_idx, group in enumerate(CHANNEL_GROUPS):
+            if ch_idx in group:
+                return group_idx
+        return None
+
+    def add(self, amplitudes):
+        # Resample amplitudes to fit width
+        resampled = self._resample(amplitudes, self.width)
+        self.rows.insert(0, resampled)
+        # Keep only height rows
+        if len(self.rows) > self.height:
+            self.rows = self.rows[:self.height]
+
+    def _resample(self, data, target_len):
+        """Resample data to target length"""
+        if len(data) == target_len:
+            return data
+        result = []
+        ratio = len(data) / target_len
+        for i in range(target_len):
+            start = int(i * ratio)
+            end = int((i + 1) * ratio)
+            if end > start:
+                result.append(sum(data[start:end]) / (end - start))
+            else:
+                result.append(data[start])
+        return result
+
+    def _get_color(self, value):
+        """Map dBm value to color index"""
+        normalized = (value - self.min_val) / (self.max_val - self.min_val)
+        normalized = max(0, min(1, normalized))
+        idx = int(normalized * (len(self.COLORS) - 1))
+        return self.COLORS[idx]
+
+    def render(self):
+        if not self.rows:
+            return []
+
+        lines = []
+        for row in self.rows:
+            line = ""
+            for val in row:
+                color = self._get_color(val)
+                # Use block character with background color
+                line += f"\033[48;5;{color}m \033[0m"
+            lines.append(line)
+
+        # Pad with empty rows if needed
+        empty_line = " " * self.width
+        while len(lines) < self.height:
+            lines.append(empty_line)
+
+        return lines
+
+    def render_freq_scale(self):
+        """Render frequency axis with ticks"""
+        if self.freq_start == 0 and self.freq_stop == 0:
+            return "", ""
+
+        freq_range = self.freq_stop - self.freq_start
+        num_ticks = 5  # Number of labeled ticks
+
+        # Build tick marks line
+        ticks = [" "] * self.width
+        labels_line = [" "] * self.width
+
+        for i in range(num_ticks):
+            pos = int(i * (self.width - 1) / (num_ticks - 1))
+            freq = self.freq_start + (i * freq_range / (num_ticks - 1))
+            ticks[pos] = "│"
+
+            # Format label
+            label = f"{freq:.0f}"
+            # Center label on tick position
+            label_start = pos - len(label) // 2
+            if label_start < 0:
+                label_start = 0
+            if label_start + len(label) > self.width:
+                label_start = self.width - len(label)
+
+            for j, char in enumerate(label):
+                if 0 <= label_start + j < self.width:
+                    labels_line[label_start + j] = char
+
+        tick_line = "".join(ticks)
+        label_line = "".join(labels_line)
+
+        return tick_line, label_line
+
+    def render_color_legend(self):
+        """Render a horizontal color legend showing dBm scale"""
+        legend_width = 40
+        label = "dBm: "
+
+        # Build color bar
+        bar = ""
+        for i in range(legend_width):
+            normalized = i / (legend_width - 1)
+            idx = int(normalized * (len(self.COLORS) - 1))
+            color = self.COLORS[idx]
+            bar += f"\033[48;5;{color}m \033[0m"
+
+        # Build scale labels
+        low_label = f"{self.min_val:.0f}"
+        high_label = f"{self.max_val:.0f}"
+        mid_val = (self.min_val + self.max_val) / 2
+        mid_label = f"{mid_val:.0f}"
+
+        # Position labels
+        scale_line = low_label
+        padding = legend_width - len(low_label) - len(high_label)
+        mid_pos = legend_width // 2 - len(mid_label) // 2 - len(low_label)
+
+        if mid_pos > 0:
+            scale_line += " " * mid_pos + mid_label
+            remaining = legend_width - len(scale_line) - len(high_label)
+            scale_line += " " * remaining + high_label
+        else:
+            scale_line += " " * padding + high_label
+
+        return f"{label}{bar}", f"     {scale_line}"
+
+    def render_channel_markers(self):
+        """Render channel markers with group colors"""
+        if not self.show_channels:
+            return "", ""
+        if self.freq_start == 0 and self.freq_stop == 0:
+            return "", ""
+
+        # Build marker line and label line
+        markers = [" "] * self.width
+        labels = [" "] * self.width
+        marker_colors = [None] * self.width
+        label_colors = [None] * self.width
+
+        for ch_idx, freq in enumerate(CHANNELS):
+            # Skip if outside range
+            if freq < self.freq_start or freq > self.freq_stop:
+                continue
+
+            pos = self._freq_to_pos(freq)
+            if pos < 0 or pos >= self.width:
+                continue
+
+            # Determine color
+            if ch_idx in BROADCAST_CHANNELS:
+                color = BROADCAST_COLOR
+            else:
+                group = self._get_channel_group(ch_idx)
+                color = GROUP_COLORS[group] if group is not None else 244
+
+            # Set marker
+            markers[pos] = "▼"
+            marker_colors[pos] = color
+
+            # Channel number label (try to place it)
+            label = f"{ch_idx}"
+            label_start = pos - len(label) // 2
+
+            # Check if space is available
+            can_place = True
+            for j in range(len(label)):
+                check_pos = label_start + j
+                if check_pos < 0 or check_pos >= self.width:
+                    can_place = False
+                    break
+                if labels[check_pos] != " ":
+                    can_place = False
+                    break
+
+            if can_place:
+                for j, char in enumerate(label):
+                    if 0 <= label_start + j < self.width:
+                        labels[label_start + j] = char
+                        label_colors[label_start + j] = color
+
+        # Build colored output strings
+        marker_line = ""
+        for i, char in enumerate(markers):
+            if marker_colors[i] is not None:
+                marker_line += f"\033[38;5;{marker_colors[i]}m{char}\033[0m"
+            else:
+                marker_line += char
+
+        label_line = ""
+        for i, char in enumerate(labels):
+            if label_colors[i] is not None:
+                label_line += f"\033[38;5;{label_colors[i]}m{char}\033[0m"
+            else:
+                label_line += char
+
+        return marker_line, label_line
+
+# ---------------------------------------------------------
 # Cleanup
 # ---------------------------------------------------------
 
@@ -105,6 +415,7 @@ Run continuously until Ctrl+C:
     parser.add_argument("-p", dest="port", help="USB port to use, otherwise will try to find it", default=None)
     parser.add_argument("-r", dest="reset", help="reset RF Explorer", action='store_true')
     parser.add_argument("-o", dest="output", help="output CSV file (required)", required=True)
+    parser.add_argument("--no-channels", dest="no_channels", help="hide channel markers", action='store_true')
     return parser.parse_args()
 
 # ---------------------------------------------------------
@@ -209,6 +520,22 @@ def main():
     last_count = objRFE.SweepData.Count
     start_time = time.time()
     sweep_count = 0
+    show_channels = not args.no_channels
+    waterfall = Waterfall(show_channels=show_channels)
+
+    # Set frequency range for scale
+    freq_start = objSweepTemp.GetFrequencyMHZ(0)
+    freq_stop = objSweepTemp.GetFrequencyMHZ(total_steps - 1)
+    waterfall.set_freq_range(freq_start, freq_stop)
+
+    # Calculate display height (status + legend + waterfall + channel markers + freq scale)
+    display_lines = 1 + 2 + WATERFALL_HEIGHT + 2  # status + legend + waterfall + freq scale
+    if show_channels:
+        display_lines += 2  # channel markers + labels
+
+    # Print initial empty lines for display area
+    for _ in range(display_lines):
+        print("", file=sys.stderr)
 
     while True:
         # Check duration
@@ -241,10 +568,37 @@ def main():
 
             last_count = objRFE.SweepData.Count
             sweep_count += 1
-
-            # Show progress
             elapsed = time.time() - start_time
-            print(f"\rSweeps: {sweep_count} | Elapsed: {elapsed:.1f}s | Avg: {average:.1f} dBm", end='', file=sys.stderr)
+
+            # Update waterfall
+            waterfall.add(amplitudes)
+
+            # Move cursor up to redraw
+            print(f"\033[{display_lines}A", end='', file=sys.stderr)
+
+            # Status line
+            print(f"\033[KSweeps: {sweep_count} | Elapsed: {elapsed:.1f}s | Avg: {average:.1f} dBm", file=sys.stderr)
+
+            # Color legend
+            legend_bar, legend_scale = waterfall.render_color_legend()
+            print(f"\033[K{legend_bar}", file=sys.stderr)
+            print(f"\033[K{legend_scale}", file=sys.stderr)
+
+            # Render waterfall
+            for line in waterfall.render():
+                print(f"\033[K{line}", file=sys.stderr)
+
+            # Render channel markers (if enabled)
+            if show_channels:
+                ch_markers, ch_labels = waterfall.render_channel_markers()
+                print(f"\033[K{ch_markers}", file=sys.stderr)
+                print(f"\033[K{ch_labels}", file=sys.stderr)
+
+            # Render frequency scale
+            tick_line, label_line = waterfall.render_freq_scale()
+            print(f"\033[K{tick_line}", file=sys.stderr)
+            print(f"\033[K{label_line}", end='', file=sys.stderr)
+            sys.stderr.flush()
 
         time.sleep(0.001)
 
