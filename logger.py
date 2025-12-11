@@ -14,6 +14,7 @@ import argparse
 import textwrap
 import csv
 import atexit
+import shutil
 from datetime import datetime
 
 import RFExplorer
@@ -117,7 +118,13 @@ BROADCAST_COLOR = 255  # white
 # ---------------------------------------------------------
 
 WATERFALL_HEIGHT = 20  # rows of history
-WATERFALL_WIDTH = 80   # columns (will be scaled to fit spectrum)
+
+def get_terminal_width():
+    """Get terminal width, with fallback"""
+    try:
+        return shutil.get_terminal_size().columns
+    except:
+        return 80
 
 class Waterfall:
     # Color gradient from blue (low) -> cyan -> green -> yellow -> red (high)
@@ -131,9 +138,9 @@ class Waterfall:
         197, 198, 199, 200, 201,  # bright reds/magentas
     ]
 
-    def __init__(self, height=WATERFALL_HEIGHT, width=WATERFALL_WIDTH, show_channels=True):
+    def __init__(self, height=WATERFALL_HEIGHT, width=None, show_channels=True):
         self.height = height
-        self.width = width
+        self.width = width or get_terminal_width()
         self.rows = []  # list of amplitude arrays
         self.min_val = -100  # dBm floor
         self.max_val = -30   # dBm ceiling
@@ -144,6 +151,14 @@ class Waterfall:
     def set_freq_range(self, start, stop):
         self.freq_start = start
         self.freq_stop = stop
+
+    def update_width(self):
+        """Update width to current terminal size and resize rows"""
+        new_width = get_terminal_width()
+        if new_width != self.width:
+            self.width = new_width
+            # Resample existing rows to new width
+            self.rows = [self._resample(row, new_width) for row in self.rows]
 
     def _freq_to_pos(self, freq_mhz):
         """Convert frequency to x position"""
@@ -190,10 +205,9 @@ class Waterfall:
         return self.COLORS[idx]
 
     def render(self):
-        if not self.rows:
-            return []
-
         lines = []
+
+        # Render existing rows
         for row in self.rows:
             line = ""
             for val in row:
@@ -202,7 +216,7 @@ class Waterfall:
                 line += f"\033[48;5;{color}m \033[0m"
             lines.append(line)
 
-        # Pad with empty rows if needed
+        # Pad with empty rows to reach height
         empty_line = " " * self.width
         while len(lines) < self.height:
             lines.append(empty_line)
@@ -276,6 +290,20 @@ class Waterfall:
             scale_line += " " * padding + high_label
 
         return f"{label}{bar}", f"     {scale_line}"
+
+    def render_group_legend(self):
+        """Render channel group color legend"""
+        if not self.show_channels:
+            return ""
+
+        parts = []
+        for i, color in enumerate(GROUP_COLORS):
+            parts.append(f"\033[38;5;{color}m■\033[0m G{i}")
+
+        # Add broadcast
+        parts.append(f"\033[38;5;{BROADCAST_COLOR}m■\033[0m BC")
+
+        return "Groups: " + "  ".join(parts)
 
     def render_channel_markers(self):
         """Render channel markers with group colors"""
@@ -528,14 +556,33 @@ def main():
     freq_stop = objSweepTemp.GetFrequencyMHZ(total_steps - 1)
     waterfall.set_freq_range(freq_start, freq_stop)
 
-    # Calculate display height (status + legend + waterfall + channel markers + freq scale)
-    display_lines = 1 + 2 + WATERFALL_HEIGHT + 2  # status + legend + waterfall + freq scale
+    # Calculate display height:
+    # - 1 status line
+    # - WATERFALL_HEIGHT rows
+    # - 2 channel lines (markers + labels) if enabled
+    # - 2 freq scale lines (ticks + labels)
+    # - 2 dBm legend lines (bar + scale)
+    # - 1 group legend line (if channels enabled)
+    display_lines = 1 + WATERFALL_HEIGHT + 2 + 2  # status + waterfall + freq scale + dBm legend
     if show_channels:
-        display_lines += 2  # channel markers + labels
+        display_lines += 2 + 1  # channel markers/labels + group legend
 
-    # Print initial empty lines for display area
-    for _ in range(display_lines):
+    # Print initial display structure (so cursor positioning works correctly)
+    print("Initializing display...", file=sys.stderr)
+    for _ in range(WATERFALL_HEIGHT):
         print("", file=sys.stderr)
+    if show_channels:
+        print("", file=sys.stderr)  # channel markers
+        print("", file=sys.stderr)  # channel labels
+    print("", file=sys.stderr)  # freq ticks
+    print("", file=sys.stderr)  # freq labels
+    print("", file=sys.stderr)  # dBm bar
+    print("", file=sys.stderr)  # dBm scale
+    if show_channels:
+        print("", file=sys.stderr)  # group legend
+
+    # Move cursor up to start of display area
+    print(f"\033[{display_lines}A", end='', file=sys.stderr)
 
     while True:
         # Check duration
@@ -544,6 +591,11 @@ def main():
 
         # Process received data
         objRFE.ProcessReceivedString(True)
+
+        # Clean buffer before it gets full (library buffer holds ~1000)
+        if objRFE.SweepData.Count > 500:
+            objRFE.SweepData.CleanAll()
+            last_count = 0
 
         # Write new sweeps
         if objRFE.SweepData.Count > last_count:
@@ -570,19 +622,12 @@ def main():
             sweep_count += 1
             elapsed = time.time() - start_time
 
-            # Update waterfall
+            # Update waterfall (with dynamic width)
+            waterfall.update_width()
             waterfall.add(amplitudes)
-
-            # Move cursor up to redraw
-            print(f"\033[{display_lines}A", end='', file=sys.stderr)
 
             # Status line
             print(f"\033[KSweeps: {sweep_count} | Elapsed: {elapsed:.1f}s | Avg: {average:.1f} dBm", file=sys.stderr)
-
-            # Color legend
-            legend_bar, legend_scale = waterfall.render_color_legend()
-            print(f"\033[K{legend_bar}", file=sys.stderr)
-            print(f"\033[K{legend_scale}", file=sys.stderr)
 
             # Render waterfall
             for line in waterfall.render():
@@ -597,12 +642,27 @@ def main():
             # Render frequency scale
             tick_line, label_line = waterfall.render_freq_scale()
             print(f"\033[K{tick_line}", file=sys.stderr)
-            print(f"\033[K{label_line}", end='', file=sys.stderr)
+            print(f"\033[K{label_line}", file=sys.stderr)
+
+            # Render legends at bottom
+            legend_bar, legend_scale = waterfall.render_color_legend()
+            print(f"\033[K{legend_bar}", file=sys.stderr)
+            print(f"\033[K{legend_scale}", file=sys.stderr)
+
+            # Group legend only if channels enabled
+            if show_channels:
+                group_legend = waterfall.render_group_legend()
+                print(f"\033[K{group_legend}", file=sys.stderr)
+
+            # Move cursor back up for next redraw (cursor is now on line after last print)
+            print(f"\033[{display_lines}A", end='', file=sys.stderr)
             sys.stderr.flush()
 
         time.sleep(0.001)
 
+    # Move cursor down to after display, then print summary
     elapsed = time.time() - start_time
+    print(f"\033[{display_lines}B", end='', file=sys.stderr)  # Move down
     print(f"\nLogged {sweep_count} sweeps in {elapsed:.1f} seconds", file=sys.stderr)
 
 if __name__ == "__main__":
